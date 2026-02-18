@@ -30,15 +30,23 @@ export function generateWorkerCode(opts: WorkerTemplateOptions): string {
   const serverFactory = buildServerFactory(opts.exportConvention)
 
   return `
-// mcp-deploy v1.0.0 — Generated Cloudflare Worker
+// mcp-deploy v2.0.0 — Generated Cloudflare Worker
 // Script: ${opts.scriptName}  |  Server: ${opts.serverName}
 // Regenerate: mcp-deploy update ./your-server
 
 ${serverImport}
 
+interface AnalyticsDataset {
+  writeDataPoint(event: { blobs?: string[]; indexes?: string[] }): void
+}
+
 interface Env {
   MCP_SESSION: DurableObjectNamespace
   API_KEY: string
+  ANALYTICS?: AnalyticsDataset
+  RATE_LIMIT_PER_MIN?: string
+  SESSION_TIMEOUT_MIN?: string
+  [key: string]: unknown
 }
 
 function reqId(): string {
@@ -79,8 +87,11 @@ export default {
 
     const url = new URL(request.url)
 
+    // Analytics Engine — log every authenticated request
+    env.ANALYTICS?.writeDataPoint({ blobs: [url.pathname, request.method], indexes: [url.pathname] })
+
     if (url.pathname === '/health' && request.method === 'GET') {
-      return withCors(jsonRes({ status: 'ok', version: '1.0.0', ts: Date.now() }), id)
+      return withCors(jsonRes({ status: 'ok', version: '2.0.0', ts: Date.now() }), id)
     }
 
     if (url.pathname === '/info' && request.method === 'GET') {
@@ -131,10 +142,13 @@ export class McpSession {
   private reqCount = 0
   private windowStart = Date.now()
   private lastActivity = Date.now()
-  private readonly RATE_LIMIT = 100
-  private readonly SESSION_TIMEOUT_MS = 30 * 60 * 1000
+  private readonly RATE_LIMIT: number
+  private readonly SESSION_TIMEOUT_MS: number
 
-  constructor(private state: DurableObjectState, private env: Env) {}
+  constructor(private state: DurableObjectState, private env: Env) {
+    this.RATE_LIMIT = parseInt(env.RATE_LIMIT_PER_MIN ?? '100') || 100
+    this.SESSION_TIMEOUT_MS = (parseInt(env.SESSION_TIMEOUT_MIN ?? '30') || 30) * 60_000
+  }
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url)
@@ -156,6 +170,11 @@ export class McpSession {
       postUrl.pathname = '/messages'
       postUrl.search = \`?sessionId=\${sessionId}\`
       this.transport = new CloudflareSSETransport(postUrl.toString(), writeSSE, this.writer)
+
+      // Extract USER_* env vars for factory-style servers
+      const userEnv = Object.fromEntries(
+        Object.entries(this.env).filter(([k, v]) => k.startsWith('USER_') && typeof v === 'string')
+      ) as Record<string, string>
 
       let server: { connect: (t: CloudflareSSETransport) => Promise<void> }
       try {
@@ -311,11 +330,11 @@ function buildServerFactory(convention: ExportConvention): string {
     case 'named-server':
       return '_userServer'
     case 'default-factory':
-      return '(typeof _userServer === "function" ? _userServer() : _userServer)'
+      return '(typeof _userServer === "function" ? _userServer(userEnv) : _userServer)'
     case 'named-factory':
-      return '_userServerFactory()'
+      return '_userServerFactory(userEnv)'
     default:
-      return '(typeof _userServer === "function" ? _userServer() : _userServer)'
+      return '(typeof _userServer === "function" ? _userServer(userEnv) : _userServer)'
   }
 }
 

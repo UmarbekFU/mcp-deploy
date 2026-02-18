@@ -2,6 +2,15 @@ import Conf from 'conf'
 import path from 'path'
 import fs from 'fs'
 
+export interface HistoryEntry {
+  deployedAt: string
+  bundleHash: string
+  bundleFile: string       // absolute path to stored bundle copy
+  sizeBytes: number
+  entryRelative: string
+  exportConvention: string
+}
+
 export interface DeploymentRecord {
   name: string
   serverPath: string
@@ -12,6 +21,10 @@ export interface DeploymentRecord {
   scriptName: string
   deployedAt: string
   lastUpdated: string
+  isPreview?: boolean
+  previewOf?: string
+  bundleHash?: string
+  history?: HistoryEntry[]
 }
 
 export interface GlobalConfig {
@@ -59,11 +72,15 @@ export function readProjectState(): ProjectState {
 
 export function writeProjectState(state: ProjectState): void {
   if (!fs.existsSync(STATE_DIR)) fs.mkdirSync(STATE_DIR, { recursive: true })
-  fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), 'utf-8')
+
+  // Atomic write: write to tmp then rename (POSIX atomic on same filesystem)
+  const tmpFile = STATE_FILE + '.tmp'
+  fs.writeFileSync(tmpFile, JSON.stringify(state, null, 2), 'utf-8')
+  fs.renameSync(tmpFile, STATE_FILE)
 
   // Write .gitignore to exclude secrets from version control
   const gi = path.join(STATE_DIR, '.gitignore')
-  fs.writeFileSync(gi, '# mcp-deploy secrets — do not commit\nstate.json\n')
+  fs.writeFileSync(gi, '# mcp-deploy secrets — do not commit\nstate.json\nstate.tmp\nhistory/\n')
 }
 
 export function upsertDeployment(record: DeploymentRecord): void {
@@ -89,6 +106,17 @@ export function removeDeployment(name: string): boolean {
 
 export function getApiKey(name: string): string | undefined {
   return getDeployment(name)?.apiKey
+}
+
+export function addHistoryEntry(name: string, entry: HistoryEntry): void {
+  const state = readProjectState()
+  const idx = state.deployments.findIndex(d => d.name === name)
+  if (idx < 0) return
+  const d = state.deployments[idx]!
+  const history = d.history ?? []
+  history.unshift(entry)
+  state.deployments[idx] = { ...d, history: history.slice(0, 5) }
+  writeProjectState(state)
 }
 
 /** Resolve a dotted key like "cloudflare.accountId" from global config */

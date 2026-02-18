@@ -124,7 +124,7 @@ async function runWranglerDeploy(
 
 // ── CF API helpers ────────────────────────────────────────────────────────────
 
-async function cfFetch<T = unknown>(
+export async function cfFetch<T = unknown>(
   creds: CloudflareCredentials,
   method: string,
   endpoint: string,
@@ -194,6 +194,40 @@ export async function deleteWorker(
   await cfFetch(
     creds, 'DELETE',
     `/accounts/${creds.accountId}/workers/scripts/${scriptName}`
+  )
+}
+
+export async function setWorkerEnvVar(
+  creds: CloudflareCredentials,
+  scriptName: string,
+  key: string,
+  value: string
+): Promise<void> {
+  await cfFetch(
+    creds, 'PUT',
+    `/accounts/${creds.accountId}/workers/scripts/${scriptName}/secrets`,
+    { name: key, text: value, type: 'secret_text' }
+  )
+}
+
+export async function deleteWorkerEnvVar(
+  creds: CloudflareCredentials,
+  scriptName: string,
+  key: string
+): Promise<void> {
+  await cfFetch(
+    creds, 'DELETE',
+    `/accounts/${creds.accountId}/workers/scripts/${scriptName}/secrets/${key}`
+  )
+}
+
+export async function listWorkerEnvVars(
+  creds: CloudflareCredentials,
+  scriptName: string
+): Promise<Array<{ name: string; type: string }>> {
+  return cfFetch<Array<{ name: string; type: string }>>(
+    creds, 'GET',
+    `/accounts/${creds.accountId}/workers/scripts/${scriptName}/secrets`
   )
 }
 

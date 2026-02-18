@@ -8,10 +8,37 @@ import { logger } from '../utils/logger.js'
 export interface RemoveCommandOptions {
   force?: boolean
   json?: boolean
+  preview?: boolean
 }
 
 export async function runRemove(name?: string, opts: RemoveCommandOptions = {}): Promise<void> {
   loadDotEnv()
+
+  // --preview: bulk-remove all preview deployments for a base name
+  if (opts.preview && name) {
+    const state = readProjectState()
+    const previews = state.deployments.filter(d => d.isPreview && d.previewOf === name)
+    if (previews.length === 0) {
+      logger.warn(`No preview deployments found for "${name}".`)
+      return
+    }
+    logger.info(`Removing ${previews.length} preview(s) for ${chalk.bold(name)}…`)
+    const credentials = resolveCredentials({ accountId: previews[0]!.accountId })
+    const removed: string[] = []
+    for (const p of previews) {
+      try {
+        await deleteWorker(credentials, p.scriptName)
+        removeDeployment(p.name)
+        removed.push(p.name)
+        logger.success(`Removed preview: ${chalk.cyan(p.name)}`)
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err)
+        logger.warn(`Could not remove ${p.name}: ${msg}`)
+      }
+    }
+    if (opts.json) logger.json({ success: true, removed })
+    return
+  }
 
   let deploymentName = name
   if (!deploymentName) {

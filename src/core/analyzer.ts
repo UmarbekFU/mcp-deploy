@@ -141,7 +141,7 @@ function findPackageRoot(file: string): string | null {
   return null
 }
 
-function detectExportConvention(source: string): ExportConvention {
+export function detectExportConvention(source: string): ExportConvention {
   // export default server / export default new McpServer(...)
   if (/export\s+default\s+(?:new\s+\w+|server\b)/.test(source)) return 'default-server'
 
@@ -159,7 +159,7 @@ function detectExportConvention(source: string): ExportConvention {
   return 'unknown'
 }
 
-function detectServerName(source: string): string {
+export function detectServerName(source: string): string {
   const m = source.match(/(?:McpServer|new\s+Server)\s*\(\s*\{[^}]*name\s*:\s*["'`]([^"'`]+)["'`]/)
   return m?.[1] ?? 'mcp-server'
 }

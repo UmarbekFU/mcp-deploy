@@ -4,6 +4,7 @@
  */
 
 import * as esbuild from 'esbuild'
+import crypto from 'crypto'
 import fs from 'fs'
 import path from 'path'
 import os from 'os'
@@ -16,6 +17,8 @@ export interface BundleResult {
   workerFile: string
   /** Bundle size in bytes */
   sizeBytes: number
+  /** SHA-256 hex digest of the bundle (for history/rollback dedup) */
+  bundleHash: string
   /** Cleanup function */
   cleanup: () => void
 }
@@ -92,7 +95,9 @@ export async function bundleServer(
     throw err
   }
 
-  const sizeBytes = fs.statSync(workerFile).size
+  const bundleBytes = fs.readFileSync(workerFile)
+  const sizeBytes = bundleBytes.length
+  const bundleHash = crypto.createHash('sha256').update(bundleBytes).digest('hex')
 
   if (sizeBytes > MAX_SIZE) {
     fs.rmSync(outDir, { recursive: true, force: true })
@@ -106,6 +111,7 @@ export async function bundleServer(
     outDir,
     workerFile,
     sizeBytes,
+    bundleHash,
     cleanup: () => {
       try { fs.rmSync(outDir, { recursive: true, force: true }) } catch { /* ignore */ }
     },
@@ -118,4 +124,4 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(2)}MB`
 }
 
-export { WARN_SIZE }
+export { WARN_SIZE, MAX_SIZE }

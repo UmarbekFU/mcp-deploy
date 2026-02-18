@@ -12,6 +12,8 @@
 
 import ora from 'ora'
 import chalk from 'chalk'
+import crypto from 'crypto'
+import fs from 'fs'
 import path from 'path'
 import { loadDotEnv } from '../utils/env.js'
 import { analyzeServer } from '../core/analyzer.js'
@@ -19,13 +21,15 @@ import { bundleServer, formatBytes, WARN_SIZE } from '../core/bundler.js'
 import { generateWorkerCode, generateWranglerToml } from '../providers/cloudflare/templates/worker.js'
 import { deployCloudflareworker, resolveCredentials } from '../providers/cloudflare/deployer.js'
 import { generateApiKey } from '../auth/tokens.js'
-import { upsertDeployment, getDeployment, globalConfig } from '../utils/config.js'
+import { upsertDeployment, getDeployment, addHistoryEntry, globalConfig } from '../utils/config.js'
 import { logger } from '../utils/logger.js'
 
 export interface DeployCommandOptions {
   name?: string
   verbose?: boolean
   json?: boolean
+  dryRun?: boolean
+  preview?: boolean
 }
 
 export async function runDeploy(serverPath: string, opts: DeployCommandOptions): Promise<void> {
@@ -55,18 +59,20 @@ export async function runDeploy(serverPath: string, opts: DeployCommandOptions):
     // Surface warnings after analysis
     for (const w of analysis.warnings) logger.warn(w)
 
-    // Resolve credentials (env → .env → global config)
+    // Resolve credentials — deferred for dry-run (placeholder used in wrangler.toml)
     const cfConfig = globalConfig.get('cloudflare')
-    const credentials = resolveCredentials({
-      accountId: cfConfig?.accountId,
-      apiToken:  cfConfig?.apiToken,
-    })
+    const credentials = opts.dryRun
+      ? { accountId: 'dry-run', apiToken: 'dry-run' }
+      : resolveCredentials({ accountId: cfConfig?.accountId, apiToken: cfConfig?.apiToken })
 
     // ── Step 2: Generate wrapper ──────────────────────────────────────────────
     const s2 = ora({ text: 'Generating Worker wrapper…', prefixText: chalk.dim('[2/5]') }).start()
 
-    const scriptName = sanitizeScriptName(opts.name ?? analysis.serverName)
-    const existing = getDeployment(scriptName)
+    const baseName = sanitizeScriptName(opts.name ?? analysis.serverName)
+    const scriptName = opts.preview
+      ? `${baseName}-prev-${crypto.randomBytes(3).toString('hex')}`
+      : baseName
+    const existing = opts.preview ? undefined : getDeployment(scriptName)
     const isUpdate = !!existing
 
     const workerCode = generateWorkerCode({
@@ -99,6 +105,23 @@ export async function runDeploy(serverPath: string, opts: DeployCommandOptions):
       throw err
     }
 
+    // ── Dry-run exit ──────────────────────────────────────────────────────────
+    if (opts.dryRun) {
+      logger.blank()
+      logger.box([
+        chalk.bold.yellow('Dry-run complete — no deployment made'),
+        '',
+        `${chalk.dim('Entry:')}       ${analysis.entryRelative}`,
+        `${chalk.dim('Convention:')} ${analysis.exportConvention}`,
+        `${chalk.dim('Script:')}     ${scriptName}`,
+        `${chalk.dim('Bundle:')}     ${formatBytes(bundle.sizeBytes)}`,
+        `${chalk.dim('Hash:')}       ${bundle.bundleHash.slice(0, 12)}…`,
+        '',
+        chalk.dim('Run without --dry-run to deploy.'),
+      ])
+      return
+    }
+
     // ── Step 4: Deploy ────────────────────────────────────────────────────────
     const s4 = ora({ text: 'Deploying to Cloudflare Workers…', prefixText: chalk.dim('[4/5]') }).start()
     const apiKey = isUpdate ? existing!.apiKey : generateApiKey()
@@ -121,6 +144,15 @@ export async function runDeploy(serverPath: string, opts: DeployCommandOptions):
     // ── Step 5: Save record ───────────────────────────────────────────────────
     const s5 = ora({ text: 'Saving deployment record…', prefixText: chalk.dim('[5/5]') }).start()
     const now = new Date().toISOString()
+
+    // Store bundle copy for rollback history
+    const historyDir = path.join('.mcp-deploy', 'history', scriptName)
+    const bundleFile = path.join(historyDir, `${bundle.bundleHash.slice(0, 12)}.worker.js`)
+    try {
+      fs.mkdirSync(historyDir, { recursive: true })
+      fs.copyFileSync(bundle.workerFile, bundleFile)
+    } catch { /* non-fatal — history is best-effort */ }
+
     upsertDeployment({
       name: scriptName,
       serverPath: path.resolve(serverPath),
@@ -131,7 +163,20 @@ export async function runDeploy(serverPath: string, opts: DeployCommandOptions):
       scriptName,
       deployedAt: existing?.deployedAt ?? now,
       lastUpdated: now,
+      bundleHash: bundle.bundleHash,
+      ...(opts.preview ? { isPreview: true, previewOf: baseName } : {}),
     })
+
+    // Record to rolling history (last 5 deploys)
+    addHistoryEntry(scriptName, {
+      deployedAt: now,
+      bundleHash: bundle.bundleHash,
+      bundleFile: path.resolve(bundleFile),
+      sizeBytes: bundle.sizeBytes,
+      entryRelative: analysis.entryRelative,
+      exportConvention: analysis.exportConvention,
+    })
+
     s5.succeed('Deployment record saved (.mcp-deploy/state.json)')
 
     // ── Output ────────────────────────────────────────────────────────────────
@@ -148,7 +193,8 @@ export async function runDeploy(serverPath: string, opts: DeployCommandOptions):
 
     logger.blank()
     logger.box([
-      chalk.bold.green(`${isUpdate ? 'Update' : 'Deployment'} successful!`),
+      chalk.bold.green(opts.preview ? 'Preview deployment live!' : `${isUpdate ? 'Update' : 'Deployment'} successful!`),
+      ...(opts.preview ? [chalk.dim(`Preview of: ${baseName}`)] : []),
       '',
       `${chalk.dim('URL')}        ${chalk.cyan.underline(deployResult.url)}`,
       `${chalk.dim('API Key')}    ${chalk.yellow(apiKey)}`,

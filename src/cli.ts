@@ -1,19 +1,24 @@
 #!/usr/bin/env node
 
 /**
- * mcp-deploy v1.0.0 — One-command MCP server deployment
+ * mcp-deploy v2.0.0 — One-command MCP server deployment
  *
  * Commands:
- *   mcp-deploy <path>              Deploy to Cloudflare Workers
- *   mcp-deploy update <path>      Redeploy (keeps existing API key)
- *   mcp-deploy remove [name]      Delete deployment
- *   mcp-deploy list               List all deployments
- *   mcp-deploy status [name]      Health check
- *   mcp-deploy logs [name]        Tail live logs
- *   mcp-deploy key show [name]    Print API key
- *   mcp-deploy key rotate [name]  Generate new API key
- *   mcp-deploy init <name>        Scaffold a new MCP server
- *   mcp-deploy config set/get     Manage global credentials
+ *   mcp-deploy <path>                  Deploy to Cloudflare Workers
+ *   mcp-deploy update <path>          Redeploy (keeps existing API key)
+ *   mcp-deploy remove [name]          Delete deployment
+ *   mcp-deploy list                   List all deployments
+ *   mcp-deploy status [name]          Health check
+ *   mcp-deploy logs [name]            Tail live logs
+ *   mcp-deploy key show [name]        Print API key
+ *   mcp-deploy key rotate [name]      Generate new API key
+ *   mcp-deploy init <name>            Scaffold a new MCP server
+ *   mcp-deploy config set/get/list    Manage global credentials
+ *   mcp-deploy env set/list/rm        Manage Worker env vars
+ *   mcp-deploy rollback [name]        Roll back to a previous bundle
+ *   mcp-deploy doctor                 Diagnose your environment
+ *   mcp-deploy open [name]            Open /info in browser
+ *   mcp-deploy completion <shell>     Print shell completion script
  */
 
 import { Command } from 'commander'
@@ -29,6 +34,11 @@ import { runUpdate } from './commands/update.js'
 import { runKeyShow, runKeyRotate } from './commands/key.js'
 import { runInit } from './commands/init.js'
 import { runConfigSet, runConfigGet, runConfigList } from './commands/config-cmd.js'
+import { runEnvSet, runEnvList, runEnvRm } from './commands/env.js'
+import { runRollback } from './commands/rollback.js'
+import { runDoctor } from './commands/doctor.js'
+import { runOpen } from './commands/open.js'
+import { runCompletion } from './commands/completion.js'
 
 const require = createRequire(import.meta.url)
 const pkg = require('../package.json') as { version: string; description: string }
@@ -88,7 +98,9 @@ program
   .command('deploy <server-path>', { isDefault: true })
   .description('Deploy an MCP server to Cloudflare Workers')
   .option('-n, --name <name>', 'Worker script name (default: inferred from server)')
-  .action(async (serverPath: string, cmdOpts: { name?: string }) => {
+  .option('--dry-run', 'Analyse and bundle without deploying')
+  .option('--preview', 'Deploy as an ephemeral preview (unique name, separate API key)')
+  .action(async (serverPath: string, cmdOpts: { name?: string; dryRun?: boolean; preview?: boolean }) => {
     banner()
     const root = program.opts<{ json?: boolean; verbose?: boolean }>()
     try {
@@ -116,7 +128,8 @@ program
   .command('remove [name]')
   .description('Delete a deployed MCP server from Cloudflare')
   .option('-f, --force', 'Skip confirmation prompt')
-  .action(async (name: string | undefined, cmdOpts: { force?: boolean }) => {
+  .option('--preview', 'Remove all preview deployments for the named deployment')
+  .action(async (name: string | undefined, cmdOpts: { force?: boolean; preview?: boolean }) => {
     banner()
     const root = program.opts<{ json?: boolean }>()
     try {
@@ -219,6 +232,87 @@ configCmd
   .description('List all stored config values')
   .action(() => {
     runConfigList()
+  })
+
+// ── env ───────────────────────────────────────────────────────────────────────
+
+const envCmd = program.command('env').description('Manage environment variables for a deployment')
+
+envCmd
+  .command('set <name> <KEY=value>')
+  .description('Set an environment variable (stored as encrypted Worker secret)')
+  .action(async (name: string, keyValue: string) => {
+    banner()
+    try {
+      await runEnvSet(name, keyValue)
+    } catch (err) { handleErr(err) }
+  })
+
+envCmd
+  .command('list <name>')
+  .description('List environment variables for a deployment')
+  .action(async (name: string) => {
+    banner()
+    try {
+      await runEnvList(name)
+    } catch (err) { handleErr(err) }
+  })
+
+envCmd
+  .command('rm <name> <KEY>')
+  .description('Remove an environment variable from a deployment')
+  .action(async (name: string, key: string) => {
+    banner()
+    try {
+      await runEnvRm(name, key)
+    } catch (err) { handleErr(err) }
+  })
+
+// ── rollback ──────────────────────────────────────────────────────────────────
+
+program
+  .command('rollback [name]')
+  .description('Roll back a deployment to a previous bundle')
+  .option('-i, --index <n>', 'History index to roll back to (0 = most recent)', '0')
+  .action(async (name: string | undefined, cmdOpts: { index: string }) => {
+    banner()
+    const root = program.opts<{ json?: boolean }>()
+    try {
+      await runRollback(name, { index: parseInt(cmdOpts.index, 10), json: root.json })
+    } catch (err) { handleErr(err) }
+  })
+
+// ── doctor ────────────────────────────────────────────────────────────────────
+
+program
+  .command('doctor')
+  .description('Diagnose your mcp-deploy environment')
+  .action(async () => {
+    banner()
+    try {
+      await runDoctor()
+    } catch (err) { handleErr(err) }
+  })
+
+// ── open ──────────────────────────────────────────────────────────────────────
+
+program
+  .command('open [name]')
+  .description('Open the deployment info page in a browser')
+  .action(async (name?: string) => {
+    banner()
+    try {
+      await runOpen(name)
+    } catch (err) { handleErr(err) }
+  })
+
+// ── completion ────────────────────────────────────────────────────────────────
+
+program
+  .command('completion <shell>')
+  .description('Print shell completion script (bash | zsh | fish)')
+  .action((shell: string) => {
+    runCompletion(shell)
   })
 
 // ── Parse ─────────────────────────────────────────────────────────────────────
