@@ -1,167 +1,185 @@
 /**
- * Generates the Cloudflare Worker wrapper code for a given MCP server.
+ * Generates Cloudflare Worker v2 wrapper code for any MCP server.
  *
  * Architecture:
- *   Main Worker  →  routes auth + SSE/POST  →  McpSessionDO (Durable Object)
- *   McpSessionDO →  owns one MCP Server instance per client connection
+ *   Main Worker  ──auth──►  McpSessionDO  (one Durable Object per client)
+ *   McpSessionDO ──────────►  user's MCP Server  (via CloudflareSSETransport)
  *
  * Protocol (MCP over HTTP+SSE):
- *   GET  /sse                    — open SSE stream, get sessionId in first event
- *   POST /messages?sessionId=X  — send JSON-RPC messages to that session
+ *   GET  /sse                    — open SSE stream; first event = POST endpoint URL
+ *   POST /messages?sessionId=X  — send JSON-RPC message to active session
+ *   GET  /health                 — liveness check
+ *   GET  /info                   — server metadata + endpoint list
  */
 
 import type { ExportConvention } from '../../../core/analyzer.js'
 
 export interface WorkerTemplateOptions {
-  /** Relative import path to the user's server (from the wrapper file) */
-  serverImportPath: string
+  /** Absolute path to the user's entry file (esbuild resolves it) */
+  serverEntryPath: string
   /** How the user exports their server */
   exportConvention: ExportConvention
-  /** Name for the CF Worker script */
+  /** CF Worker script name */
   scriptName: string
+  /** Displayed server name */
+  serverName: string
 }
 
 export function generateWorkerCode(opts: WorkerTemplateOptions): string {
-  const serverImport = buildServerImport(opts.serverImportPath, opts.exportConvention)
+  const serverImport = buildServerImport(opts.serverEntryPath, opts.exportConvention)
   const serverFactory = buildServerFactory(opts.exportConvention)
 
   return `
-// =============================================================================
-// mcp-deploy — Generated Cloudflare Worker
-// Script: ${opts.scriptName}
-// DO NOT EDIT — regenerate with: mcp-deploy ./your-server --update
-// =============================================================================
+// mcp-deploy v1.0.0 — Generated Cloudflare Worker
+// Script: ${opts.scriptName}  |  Server: ${opts.serverName}
+// Regenerate: mcp-deploy update ./your-server
 
 ${serverImport}
-
-// ── Types ────────────────────────────────────────────────────────────────────
 
 interface Env {
   MCP_SESSION: DurableObjectNamespace
   API_KEY: string
 }
 
-// ── Helpers ──────────────────────────────────────────────────────────────────
+function reqId(): string {
+  return crypto.randomUUID().slice(0, 8)
+}
 
-function unauthorized(reason = 'Unauthorized') {
-  return new Response(JSON.stringify({ error: reason }), {
-    status: 401,
-    headers: {
-      'Content-Type': 'application/json',
-      'WWW-Authenticate': 'Bearer realm="mcp-deploy"',
-    },
+function jsonRes(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
   })
 }
 
-function cors(res: Response): Response {
+function withCors(res: Response, id: string): Response {
   const h = new Headers(res.headers)
   h.set('Access-Control-Allow-Origin', '*')
   h.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
   h.set('Access-Control-Allow-Headers', 'Authorization, Content-Type')
+  h.set('X-Request-Id', id)
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h })
 }
 
-// ── Main Worker ───────────────────────────────────────────────────────────────
-
 export default {
-  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    // CORS preflight
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const id = reqId()
+
     if (request.method === 'OPTIONS') {
-      return cors(new Response(null, { status: 204 }))
+      return withCors(new Response(null, { status: 204 }), id)
     }
 
-    // Auth: Bearer token
     const authHeader = request.headers.get('Authorization') ?? ''
     const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : ''
-    if (token !== env.API_KEY) {
-      return cors(unauthorized())
+    if (!env.API_KEY || token !== env.API_KEY) {
+      return withCors(
+        jsonRes({ error: 'Unauthorized', hint: 'Authorization: Bearer <api-key>' }, 401), id
+      )
     }
 
     const url = new URL(request.url)
 
-    // Health check
     if (url.pathname === '/health' && request.method === 'GET') {
-      return cors(new Response(JSON.stringify({ status: 'ok', transport: 'sse' }), {
-        headers: { 'Content-Type': 'application/json' },
-      }))
+      return withCors(jsonRes({ status: 'ok', version: '1.0.0', ts: Date.now() }), id)
     }
 
-    // Route SSE + messages to Durable Objects
+    if (url.pathname === '/info' && request.method === 'GET') {
+      return withCors(jsonRes({
+        name: '${opts.serverName}',
+        script: '${opts.scriptName}',
+        transport: 'sse',
+        endpoints: {
+          sse:      'GET  /sse',
+          messages: 'POST /messages?sessionId=<id>',
+          health:   'GET  /health',
+          info:     'GET  /info',
+        },
+      }), id)
+    }
+
     if (url.pathname === '/sse' && request.method === 'GET') {
-      const id = env.MCP_SESSION.newUniqueId()
-      const stub = env.MCP_SESSION.get(id)
-      // Attach the DO id as a header so the DO can embed it in the endpoint event
-      const modifiedReq = new Request(request.url, {
-        method: request.method,
-        headers: { ...Object.fromEntries(request.headers), 'X-Session-Id': id.toString() },
-      })
-      return stub.fetch(modifiedReq)
+      const doId = env.MCP_SESSION.newUniqueId()
+      const stub = env.MCP_SESSION.get(doId)
+      const fwd = new Headers(request.headers)
+      fwd.set('X-Session-Id', doId.toString())
+      return stub.fetch(new Request(request.url, { method: 'GET', headers: fwd }))
     }
 
     if (url.pathname === '/messages' && request.method === 'POST') {
       const sessionId = url.searchParams.get('sessionId')
       if (!sessionId) {
-        return cors(new Response('Missing sessionId', { status: 400 }))
+        return withCors(jsonRes({ error: 'Missing ?sessionId= query param' }, 400), id)
       }
       try {
-        const id = env.MCP_SESSION.idFromString(sessionId)
-        const stub = env.MCP_SESSION.get(id)
-        return stub.fetch(request)
+        const doId = env.MCP_SESSION.idFromString(sessionId)
+        const stub = env.MCP_SESSION.get(doId)
+        return withCors(await stub.fetch(request), id)
       } catch {
-        return cors(new Response('Invalid or expired sessionId', { status: 410 }))
+        return withCors(
+          jsonRes({ error: 'Session not found or expired — reconnect via GET /sse' }, 410), id
+        )
       }
     }
 
-    return cors(new Response(JSON.stringify({
-      error: 'Not found',
-      endpoints: { sse: 'GET /sse', messages: 'POST /messages?sessionId=<id>' },
-    }), { status: 404, headers: { 'Content-Type': 'application/json' } }))
+    return withCors(jsonRes({ error: 'Not found', docs: 'GET /info' }, 404), id)
   },
 }
 
-// ── Durable Object: one per MCP session ─────────────────────────────────────
-
 export class McpSession {
   private transport: CloudflareSSETransport | null = null
-  private sessionId: string | null = null
+  private writer: WritableStreamDefaultWriter<Uint8Array> | null = null
+  private reqCount = 0
+  private windowStart = Date.now()
+  private lastActivity = Date.now()
+  private readonly RATE_LIMIT = 100
+  private readonly SESSION_TIMEOUT_MS = 30 * 60 * 1000
 
   constructor(private state: DurableObjectState, private env: Env) {}
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url)
 
-    // ── Open SSE connection ──────────────────────────────────────────────────
     if (url.pathname === '/sse' && request.method === 'GET') {
-      this.sessionId = request.headers.get('X-Session-Id') ?? this.state.id.toString()
-
+      const sessionId = request.headers.get('X-Session-Id') ?? this.state.id.toString()
       const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>()
-      const writer = writable.getWriter()
+      this.writer = writable.getWriter()
       const encoder = new TextEncoder()
 
-      const writeSSE = async (event: string, data: string) => {
-        const chunk = event ? \`event: \${event}\\ndata: \${data}\\n\\n\` : \`data: \${data}\\n\\n\`
-        await writer.write(encoder.encode(chunk))
+      const writeSSE = async (event: string, data: string): Promise<void> => {
+        const chunk = event
+          ? \`event: \${event}\\ndata: \${data}\\n\\n\`
+          : \`data: \${data}\\n\\n\`
+        await this.writer!.write(encoder.encode(chunk))
       }
 
-      // Build the POST endpoint URL the client will use
-      const postEndpoint = new URL(request.url)
-      postEndpoint.pathname = '/messages'
-      postEndpoint.search = \`?sessionId=\${this.sessionId}\`
+      const postUrl = new URL(request.url)
+      postUrl.pathname = '/messages'
+      postUrl.search = \`?sessionId=\${sessionId}\`
+      this.transport = new CloudflareSSETransport(postUrl.toString(), writeSSE, this.writer)
 
-      // MCP SSE transport implementation
-      this.transport = new CloudflareSSETransport(postEndpoint.toString(), writeSSE, writer)
-
-      // Instantiate + connect user's MCP server
-      const server = ${serverFactory}
-      if (!server || typeof server.connect !== 'function') {
-        throw new Error(
-          'Your MCP server entry must export a Server instance or a factory function.\\n' +
-          'See: https://github.com/your-org/mcp-deploy#export-conventions'
+      let server: { connect: (t: CloudflareSSETransport) => Promise<void> }
+      try {
+        server = await Promise.resolve(${serverFactory})
+        if (!server || typeof server.connect !== 'function') {
+          throw new Error('Not a valid MCP server instance (missing .connect method).')
+        }
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err)
+        await this.writer.close().catch(() => undefined)
+        return new Response(
+          \`Server init failed: \${msg}\\n\\nExport conventions:\\n\` +
+          \`  export default server\\n  export const server = ...\\n\` +
+          \`  export default function() { return new McpServer(...) }\\n\` +
+          \`  export function createServer() { return new McpServer(...) }\`,
+          { status: 500 }
         )
       }
-      await server.connect(this.transport)
 
-      const response = new Response(readable, {
+      await server.connect(this.transport)
+      await this.state.storage.setAlarm(Date.now() + 20_000)
+      this.lastActivity = Date.now()
+
+      return new Response(readable, {
         headers: {
           'Content-Type': 'text/event-stream',
           'Cache-Control': 'no-cache',
@@ -170,32 +188,68 @@ export class McpSession {
           'Access-Control-Allow-Origin': '*',
         },
       })
-      return response
     }
 
-    // ── Receive client message ───────────────────────────────────────────────
     if (url.pathname === '/messages' && request.method === 'POST') {
+      if (this.isRateLimited()) {
+        return new Response(
+          JSON.stringify({ error: 'Rate limit exceeded — max 100 req/min' }),
+          { status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': '60' } }
+        )
+      }
       if (!this.transport) {
-        return new Response('No active SSE session on this DO — reconnect via GET /sse', {
-          status: 409,
-        })
+        return new Response(
+          JSON.stringify({ error: 'No active session — reconnect via GET /sse' }),
+          { status: 409, headers: { 'Content-Type': 'application/json' } }
+        )
+      }
+      const body = await request.text()
+      try { JSON.parse(body) } catch {
+        return new Response(
+          JSON.stringify({ error: 'Invalid JSON in request body' }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } }
+        )
       }
       try {
-        const body = await request.text()
         await this.transport.handleMessage(body)
+        this.lastActivity = Date.now()
         return new Response('Accepted', { status: 202 })
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err)
-        return new Response(\`Bad request: \${msg}\`, { status: 400 })
+        return new Response(
+          JSON.stringify({ error: \`Handler error: \${msg}\` }),
+          { status: 500, headers: { 'Content-Type': 'application/json' } }
+        )
       }
     }
 
     return new Response('Not found', { status: 404 })
   }
-}
 
-// ── CloudflareSSETransport ───────────────────────────────────────────────────
-// A minimal MCP Transport that bridges the CF Workers SSE stream to the MCP SDK.
+  async alarm(): Promise<void> {
+    if (!this.writer) return
+    if (Date.now() - this.lastActivity > this.SESSION_TIMEOUT_MS) {
+      try { await this.writer.close() } catch { /* closed */ }
+      this.writer = null
+      this.transport = null
+      return
+    }
+    try {
+      const enc = new TextEncoder()
+      await this.writer.write(enc.encode(': ping\\n\\n'))
+      await this.state.storage.setAlarm(Date.now() + 20_000)
+    } catch {
+      this.writer = null
+      this.transport = null
+    }
+  }
+
+  private isRateLimited(): boolean {
+    const now = Date.now()
+    if (now - this.windowStart > 60_000) { this.reqCount = 0; this.windowStart = now }
+    return ++this.reqCount > this.RATE_LIMIT
+  }
+}
 
 type SSEWriter = (event: string, data: string) => Promise<void>
 
@@ -203,19 +257,17 @@ class CloudflareSSETransport {
   onclose?: () => void
   onerror?: (err: Error) => void
   onmessage?: (msg: unknown) => void
-
   private started = false
 
   constructor(
     private readonly postEndpoint: string,
     private readonly write: SSEWriter,
-    private readonly writer: WritableStreamDefaultWriter<Uint8Array>
+    private readonly writerRef: WritableStreamDefaultWriter<Uint8Array>
   ) {}
 
   async start(): Promise<void> {
     if (this.started) return
     this.started = true
-    // Send the MCP-required endpoint event so the client knows where to POST
     await this.write('endpoint', this.postEndpoint)
   }
 
@@ -225,39 +277,31 @@ class CloudflareSSETransport {
 
   async handleMessage(rawBody: string): Promise<void> {
     let parsed: unknown
-    try {
-      parsed = JSON.parse(rawBody)
-    } catch {
-      throw new Error('Invalid JSON')
+    try { parsed = JSON.parse(rawBody) } catch {
+      throw new Error('Malformed JSON-RPC payload')
     }
     this.onmessage?.(parsed)
   }
 
   async close(): Promise<void> {
-    try { await this.writer.close() } catch { /* already closed */ }
+    try { await this.writerRef.close() } catch { /* closed */ }
     this.onclose?.()
   }
 }
 `.trimStart()
 }
 
-// ── Helpers ──────────────────────────────────────────────────────────────────
-
-function buildServerImport(importPath: string, convention: ExportConvention): string {
-  // Normalise to relative import
-  const p = importPath.startsWith('.') ? importPath : `./${importPath}`
-
+function buildServerImport(entryPath: string, convention: ExportConvention): string {
   switch (convention) {
     case 'default-server':
     case 'default-factory':
-      return `import _userServer from '${p}'`
+      return `import _userServer from '${entryPath}'`
     case 'named-server':
-      return `import { server as _userServer } from '${p}'`
+      return `import { server as _userServer } from '${entryPath}'`
     case 'named-factory':
-      return `import { createServer as _userServerFactory } from '${p}'`
+      return `import { createServer as _userServerFactory } from '${entryPath}'`
     default:
-      // Fallback: try default import, hope for the best
-      return `import _userServer from '${p}'`
+      return `import _userServer from '${entryPath}'`
   }
 }
 
@@ -275,18 +319,24 @@ function buildServerFactory(convention: ExportConvention): string {
   }
 }
 
-// ── wrangler.toml generator ──────────────────────────────────────────────────
-
 export interface WranglerOptions {
   scriptName: string
   accountId: string
   compatibilityDate?: string
+  isUpdate?: boolean
 }
 
 export function generateWranglerToml(opts: WranglerOptions): string {
   const date = opts.compatibilityDate ?? new Date().toISOString().slice(0, 10)
-  return `
-name = "${opts.scriptName}"
+  const migrationTag = `v${Date.now()}`
+
+  const migration = opts.isUpdate ? '' : `
+[[migrations]]
+tag = "${migrationTag}"
+new_classes = ["McpSession"]
+`
+
+  return `name = "${opts.scriptName}"
 main = "worker.js"
 compatibility_date = "${date}"
 compatibility_flags = ["nodejs_compat"]
@@ -296,9 +346,5 @@ account_id = "${opts.accountId}"
 [[durable_objects.bindings]]
 name = "MCP_SESSION"
 class_name = "McpSession"
-
-[[migrations]]
-tag = "v1"
-new_classes = ["McpSession"]
-`.trimStart()
+${migration}`.trimEnd() + '\n'
 }

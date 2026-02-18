@@ -7,10 +7,10 @@ import fs from 'fs'
 import path from 'path'
 
 export type ExportConvention =
-  | 'default-server'      // export default server
-  | 'named-server'        // export const server = ...
-  | 'default-factory'     // export default function createServer() { ... }
-  | 'named-factory'       // export function createServer() { ... }
+  | 'default-server'    // export default server
+  | 'named-server'      // export const server = ...
+  | 'default-factory'   // export default function createServer() { ... }
+  | 'named-factory'     // export function createServer() { ... }
   | 'unknown'
 
 export interface ServerAnalysis {
@@ -30,6 +30,8 @@ export interface ServerAnalysis {
   dependencies: Record<string, string>
   /** Package.json root */
   packageRoot: string
+  /** Warning messages for the user */
+  warnings: string[]
 }
 
 export function analyzeServer(serverPath: string): ServerAnalysis {
@@ -39,9 +41,8 @@ export function analyzeServer(serverPath: string): ServerAnalysis {
     throw new Error(`Path does not exist: ${resolved}`)
   }
 
-  // Resolve to file if directory
   let entryFile = resolved
-  let packageRoot = resolved
+  let packageRoot: string
 
   if (fs.statSync(resolved).isDirectory()) {
     packageRoot = resolved
@@ -52,9 +53,21 @@ export function analyzeServer(serverPath: string): ServerAnalysis {
 
   const isTypeScript = entryFile.endsWith('.ts') || entryFile.endsWith('.mts')
   const source = fs.readFileSync(entryFile, 'utf-8')
+  // Strip single-line comments before regex matching
+  const strippedSource = source.replace(/\/\/[^\n]*/g, '')
 
-  const exportConvention = detectExportConvention(source)
-  const serverName = detectServerName(source)
+  const exportConvention = detectExportConvention(strippedSource)
+  const serverName = detectServerName(strippedSource)
+  const warnings: string[] = []
+
+  if (exportConvention === 'unknown') {
+    warnings.push(
+      `Could not detect a known MCP export convention in ${path.basename(entryFile)}.\n` +
+      `  Supported exports: export default server | export const server | ` +
+      `export default function() | export function createServer()\n` +
+      `  The deployment may fail if the server is not exported correctly.`
+    )
+  }
 
   // Read package.json
   const pkgPath = path.join(packageRoot, 'package.json')
@@ -62,9 +75,13 @@ export function analyzeServer(serverPath: string): ServerAnalysis {
   let dependencies: Record<string, string> = {}
 
   if (fs.existsSync(pkgPath)) {
-    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'))
-    packageName = pkg.name ?? packageName
-    dependencies = { ...pkg.dependencies, ...pkg.devDependencies }
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'))
+      packageName = pkg.name ?? packageName
+      dependencies = { ...pkg.dependencies, ...pkg.devDependencies }
+    } catch {
+      warnings.push(`Could not parse ${pkgPath} — skipping dependency analysis.`)
+    }
   }
 
   return {
@@ -76,23 +93,26 @@ export function analyzeServer(serverPath: string): ServerAnalysis {
     serverName,
     dependencies,
     packageRoot,
+    warnings,
   }
 }
 
 function resolveEntry(dir: string): string {
-  // 1. Check package.json main field
   const pkgPath = path.join(dir, 'package.json')
   if (fs.existsSync(pkgPath)) {
-    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'))
-    const candidates = [pkg.main, pkg.exports?.['.'], pkg.exports?.['./index']]
-      .filter(Boolean)
-      .map((p: string) => path.join(dir, p))
-    for (const c of candidates) {
-      if (fs.existsSync(c)) return c
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'))
+      const candidates = [pkg.main, pkg.exports?.['.'], pkg.exports?.['./index']]
+        .filter(Boolean)
+        .map((p: string) => path.join(dir, p))
+      for (const c of candidates) {
+        if (fs.existsSync(c)) return c
+      }
+    } catch {
+      // Ignore malformed package.json; fall through to name-based search
     }
   }
 
-  // 2. Common entry filenames
   const names = [
     'index.ts', 'index.mts', 'index.js', 'index.mjs',
     'server.ts', 'server.mts', 'server.js', 'server.mjs',
@@ -107,7 +127,8 @@ function resolveEntry(dir: string): string {
   throw new Error(
     `Could not find MCP server entry point in ${dir}.\n` +
     `Tried: ${names.join(', ')}\n\n` +
-    `Tip: Pass the entry file directly: mcp-deploy ./my-server/src/index.ts`
+    `Tip: Pass the entry file directly:\n` +
+    `  mcp-deploy ./my-server/src/index.ts`
   )
 }
 
@@ -121,17 +142,17 @@ function findPackageRoot(file: string): string | null {
 }
 
 function detectExportConvention(source: string): ExportConvention {
-  // export default server / new McpServer(...)
+  // export default server / export default new McpServer(...)
   if (/export\s+default\s+(?:new\s+\w+|server\b)/.test(source)) return 'default-server'
 
-  // export default function createServer / export default () =>
-  if (/export\s+default\s+(?:function|async\s+function|\()/.test(source)) return 'default-factory'
+  // export default function / export default async function / export default () =>
+  if (/export\s+default\s+(?:async\s+)?(?:function|\()/.test(source)) return 'default-factory'
 
-  // export { server } or export const server =
+  // export const server = / export let server = / export { server }
   if (/export\s+(?:const|let|var)\s+server\b/.test(source) ||
       /export\s*\{[^}]*\bserver\b/.test(source)) return 'named-server'
 
-  // export function createServer
+  // export function createServer / export const createServer =
   if (/export\s+(?:async\s+)?function\s+createServer\b/.test(source) ||
       /export\s+const\s+createServer\s*=/.test(source)) return 'named-factory'
 
@@ -139,7 +160,6 @@ function detectExportConvention(source: string): ExportConvention {
 }
 
 function detectServerName(source: string): string {
-  // McpServer({ name: "foo" }) or new Server({ name: "foo" })
-  const m = source.match(/(?:McpServer|new\s+Server)\s*\(\s*\{[^}]*name\s*:\s*["']([^"']+)["']/)
+  const m = source.match(/(?:McpServer|new\s+Server)\s*\(\s*\{[^}]*name\s*:\s*["'`]([^"'`]+)["'`]/)
   return m?.[1] ?? 'mcp-server'
 }

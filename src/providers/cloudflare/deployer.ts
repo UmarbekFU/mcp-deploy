@@ -1,11 +1,8 @@
 /**
- * Cloudflare Workers deployer.
- * Uses the Cloudflare REST API directly for full programmatic control.
- * Falls back to wrangler CLI for the initial script upload (handles DO migrations).
+ * Cloudflare Workers deployer — production-grade with retries and clean error messages.
  */
 
 import { execa } from 'execa'
-import fs from 'fs'
 import path from 'path'
 import type { BundleResult } from '../../core/bundler.js'
 
@@ -17,7 +14,7 @@ export interface CloudflareCredentials {
 export interface DeployOptions {
   scriptName: string
   bundle: BundleResult
-  apiKey: string         // MCP bearer token to set as CF secret
+  apiKey: string
   credentials: CloudflareCredentials
   wranglerTomlPath: string
   verbose?: boolean
@@ -29,35 +26,64 @@ export interface DeployResult {
 }
 
 const CF_API = 'https://api.cloudflare.com/client/v4'
+const TIMEOUT_MS = 15_000
 
-// ── Main deploy entry ────────────────────────────────────────────────────────
+// ── Main deploy entry ─────────────────────────────────────────────────────────
 
 export async function deployCloudflareworker(opts: DeployOptions): Promise<DeployResult> {
   const { scriptName, bundle, credentials, verbose } = opts
 
-  // 1. Deploy via wrangler (handles DO migrations, bindings, etc.)
-  await runWranglerDeploy(bundle.outDir, credentials, verbose)
+  // 1. Validate credentials against CF API before running wrangler
+  await validateCredentials(credentials)
 
-  // 2. Set the API_KEY secret via CF API
-  await setSecret(credentials, scriptName, 'API_KEY', opts.apiKey)
+  // 2. Deploy via wrangler (handles DO migrations, bindings, script upload)
+  const wranglerUrl = await runWranglerDeploy(bundle.outDir, credentials, verbose)
 
-  // 3. Resolve the deployed URL
-  const url = await resolveWorkerUrl(credentials, scriptName)
+  // 3. Set the API_KEY secret
+  await withRetry(() => setSecret(credentials, scriptName, 'API_KEY', opts.apiKey))
+
+  // 4. Resolve final URL (prefer wrangler output, fallback to subdomain API)
+  const url = wranglerUrl ?? await withRetry(() => resolveWorkerUrl(credentials, scriptName))
 
   return { url, scriptName }
 }
 
-// ── Wrangler deploy ──────────────────────────────────────────────────────────
+// ── Credential pre-flight ─────────────────────────────────────────────────────
+
+async function validateCredentials(creds: CloudflareCredentials): Promise<void> {
+  try {
+    await cfFetch(creds, 'GET', `/accounts/${creds.accountId}`)
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err)
+    if (msg.includes('10000') || msg.includes('Unknown account')) {
+      throw new Error(
+        `CLOUDFLARE_ACCOUNT_ID "${creds.accountId}" not found.\n` +
+        `Find your account ID at https://dash.cloudflare.com (right sidebar).`
+      )
+    }
+    if (msg.includes('9109') || msg.includes('Invalid API Token') || msg.includes('Authentication')) {
+      throw new Error(
+        `CLOUDFLARE_API_TOKEN is invalid or missing required permissions.\n` +
+        `Create a token with "Edit Cloudflare Workers" at:\n` +
+        `https://dash.cloudflare.com/profile/api-tokens`
+      )
+    }
+    throw new Error(`Cloudflare credential check failed: ${msg}`)
+  }
+}
+
+// ── Wrangler deploy ───────────────────────────────────────────────────────────
 
 async function runWranglerDeploy(
   outDir: string,
   creds: CloudflareCredentials,
   verbose = false
-): Promise<void> {
+): Promise<string | null> {
   const env: Record<string, string> = {
-    ...process.env as Record<string, string>,
+    ...(process.env as Record<string, string>),
     CLOUDFLARE_API_TOKEN: creds.apiToken,
     CLOUDFLARE_ACCOUNT_ID: creds.accountId,
+    FORCE_COLOR: '0',
   }
 
   const result = await execa(
@@ -65,30 +91,38 @@ async function runWranglerDeploy(
     { cwd: outDir, env, reject: false, all: true }
   )
 
-  if (verbose) {
-    console.log(result.all ?? '')
-  }
+  if (verbose) process.stdout.write((result.all ?? '') + '\n')
 
   if (result.exitCode !== 0) {
-    // Parse common wrangler errors into helpful messages
-    const output = result.all ?? ''
-    if (output.includes('Authentication error')) {
+    const out = result.all ?? ''
+    if (/authentication|invalid.*token/i.test(out)) {
       throw new Error(
         'Cloudflare authentication failed.\n' +
-        'Check your CLOUDFLARE_API_TOKEN has "Workers Scripts:Edit" permission.'
+        'Verify CLOUDFLARE_API_TOKEN has "Workers Scripts:Edit" permission.'
       )
     }
-    if (output.includes('workers.dev subdomain')) {
+    if (/workers\.dev subdomain|no.*subdomain/i.test(out)) {
       throw new Error(
-        'Your account does not have a workers.dev subdomain configured.\n' +
-        'Visit https://dash.cloudflare.com/?to=/:account/workers and enable it.'
+        'Your account has no workers.dev subdomain enabled.\n' +
+        'Visit https://dash.cloudflare.com/?to=/:account/workers to enable it.'
       )
     }
-    throw new Error(`wrangler deploy failed:\n${output}`)
+    if (/wrangler.*not found|command not found/i.test(out)) {
+      throw new Error(
+        'wrangler not found. Install it:\n' +
+        '  npm install -g wrangler\n' +
+        '  — or — npx wrangler is not available in your PATH.'
+      )
+    }
+    throw new Error(`wrangler deploy failed (exit ${result.exitCode}):\n\n${out}`)
   }
+
+  // Extract URL from wrangler output: "Published my-worker (url: https://...)"
+  const urlMatch = (result.all ?? '').match(/https:\/\/\S+\.workers\.dev/)
+  return urlMatch?.[0] ?? null
 }
 
-// ── CF API helpers ───────────────────────────────────────────────────────────
+// ── CF API helpers ────────────────────────────────────────────────────────────
 
 async function cfFetch<T = unknown>(
   creds: CloudflareCredentials,
@@ -103,13 +137,18 @@ async function cfFetch<T = unknown>(
       'Content-Type': 'application/json',
     },
     body: body ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(TIMEOUT_MS),
   })
 
-  const data = (await res.json()) as { success: boolean; errors: Array<{ message: string }>; result: T }
+  const data = (await res.json()) as {
+    success: boolean
+    errors: Array<{ code: number; message: string }>
+    result: T
+  }
 
   if (!data.success) {
-    const msgs = data.errors.map(e => e.message).join(', ')
-    throw new Error(`Cloudflare API error: ${msgs}`)
+    const msgs = data.errors.map(e => `[${e.code}] ${e.message}`).join('; ')
+    throw new Error(msgs)
   }
 
   return data.result
@@ -121,9 +160,9 @@ async function setSecret(
   secretName: string,
   secretValue: string
 ): Promise<void> {
+  // CF API: PUT /accounts/{id}/workers/scripts/{name}/secrets  (bulk upsert)
   await cfFetch(
-    creds,
-    'PUT',
+    creds, 'PUT',
     `/accounts/${creds.accountId}/workers/scripts/${scriptName}/secrets`,
     { name: secretName, text: secretValue, type: 'secret_text' }
   )
@@ -133,34 +172,77 @@ async function resolveWorkerUrl(
   creds: CloudflareCredentials,
   scriptName: string
 ): Promise<string> {
-  // Get the account's workers.dev subdomain
-  const subdomain = await cfFetch<{ subdomain: string }>(
-    creds,
-    'GET',
-    `/accounts/${creds.accountId}/workers/subdomain`
+  const sub = await cfFetch<{ subdomain: string }>(
+    creds, 'GET', `/accounts/${creds.accountId}/workers/subdomain`
   )
-  return `https://${scriptName}.${subdomain.subdomain}.workers.dev`
+  return `https://${scriptName}.${sub.subdomain}.workers.dev`
 }
 
-// ── Credential resolution ────────────────────────────────────────────────────
+export async function setWorkerSecret(
+  creds: CloudflareCredentials,
+  scriptName: string,
+  secretName: string,
+  secretValue: string
+): Promise<void> {
+  await setSecret(creds, scriptName, secretName, secretValue)
+}
 
-export function resolveCredentials(): CloudflareCredentials {
-  const accountId = process.env['CLOUDFLARE_ACCOUNT_ID']
-  const apiToken = process.env['CLOUDFLARE_API_TOKEN']
+export async function deleteWorker(
+  creds: CloudflareCredentials,
+  scriptName: string
+): Promise<void> {
+  await cfFetch(
+    creds, 'DELETE',
+    `/accounts/${creds.accountId}/workers/scripts/${scriptName}`
+  )
+}
+
+// ── Retry with exponential backoff ────────────────────────────────────────────
+
+async function withRetry<T>(
+  fn: () => Promise<T>,
+  attempts = 3,
+  baseDelayMs = 1000
+): Promise<T> {
+  let lastErr: unknown
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await fn()
+    } catch (err) {
+      lastErr = err
+      if (i < attempts - 1) {
+        await new Promise(r => setTimeout(r, baseDelayMs * 2 ** i))
+      }
+    }
+  }
+  throw lastErr
+}
+
+// ── Credential resolution ─────────────────────────────────────────────────────
+
+export function resolveCredentials(fallback?: { accountId?: string; apiToken?: string }): CloudflareCredentials {
+  const accountId = process.env['CLOUDFLARE_ACCOUNT_ID'] ?? fallback?.accountId
+  const apiToken  = process.env['CLOUDFLARE_API_TOKEN']  ?? fallback?.apiToken
 
   const missing: string[] = []
   if (!accountId) missing.push('CLOUDFLARE_ACCOUNT_ID')
-  if (!apiToken) missing.push('CLOUDFLARE_API_TOKEN')
+  if (!apiToken)  missing.push('CLOUDFLARE_API_TOKEN')
 
   if (missing.length > 0) {
     throw new Error(
-      `Missing required environment variables: ${missing.join(', ')}\n\n` +
-      `Set them before deploying:\n` +
-      `  export CLOUDFLARE_ACCOUNT_ID=your_account_id\n` +
-      `  export CLOUDFLARE_API_TOKEN=your_api_token\n\n` +
-      `Get your account ID: https://dash.cloudflare.com\n` +
-      `Create an API token: https://dash.cloudflare.com/profile/api-tokens\n` +
-      `  (use "Edit Cloudflare Workers" template)`
+      `Missing Cloudflare credentials: ${missing.join(', ')}\n\n` +
+      `Option 1 — Environment variables:\n` +
+      `  export CLOUDFLARE_ACCOUNT_ID=<your-account-id>\n` +
+      `  export CLOUDFLARE_API_TOKEN=<your-api-token>\n\n` +
+      `Option 2 — .env file in your project:\n` +
+      `  CLOUDFLARE_ACCOUNT_ID=<your-account-id>\n` +
+      `  CLOUDFLARE_API_TOKEN=<your-api-token>\n\n` +
+      `Option 3 — Global config:\n` +
+      `  mcp-deploy config set cloudflare.accountId <id>\n` +
+      `  mcp-deploy config set cloudflare.apiToken <token>\n\n` +
+      `Get your account ID:  https://dash.cloudflare.com (right sidebar)\n` +
+      `Create an API token:  https://dash.cloudflare.com/profile/api-tokens\n` +
+      `                      (use "Edit Cloudflare Workers" template)`
     )
   }
 
