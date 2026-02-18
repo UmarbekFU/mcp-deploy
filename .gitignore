@@ -1,0 +1,5 @@
+node_modules/
+dist/
+.mcp-deploy/
+*.js.map
+*.d.ts.map
